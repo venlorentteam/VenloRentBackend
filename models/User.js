@@ -54,6 +54,10 @@ const userSchema = new mongoose.Schema(
       trim: true,
       default: "Nigeria",
     },
+    termsAcceptedAt: { 
+      type: Date, 
+      default: null 
+    },
     onboarding: {
       searchIntent: {
         type: String, 

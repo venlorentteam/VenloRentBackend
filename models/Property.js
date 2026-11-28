@@ -15,6 +15,13 @@ const propertySchema = new mongoose.Schema(
             trim: true,
             maxlength: 100,
         },
+        publicSlug: {
+            type: String,
+            trim: true,
+            lowercase: true,
+            index: true,
+            sparse: true,
+        },
         description: {
             type: String,
             trim: true,

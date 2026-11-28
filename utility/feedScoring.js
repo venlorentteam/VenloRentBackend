@@ -5,6 +5,13 @@ const SCORE_WEIGHTS = {
   recencyBonus: 10,    // posted within the last 7 days
 }
 
+const AGENT_REQUEST_WEIGHTS = {
+  locationMatch: 40,
+  propertyTypeMatch: 30,
+  categoryMatch: 20,
+  recencyBonus: 10,
+} 
+
 const scoreProperty = (property, onboarding) => {
   let score = 0
 
@@ -37,4 +44,51 @@ const scoreProperty = (property, onboarding) => {
   return score
 }
 
-module.exports = { scoreProperty }
+const scoreRequestForAgent = (request, onboarding) => {
+  let score = 0
+  if (!onboarding || onboarding.skipped) return score
+
+  const agentLocations = [...(onboarding.locations || []), onboarding.otherLocation].filter(Boolean).map((l) => l.toLowerCase())
+  const reqTown = (request.location?.town || "").toLowerCase()
+  const reqState = (request.location?.state || "").toLowerCase()
+  if (agentLocations.some((loc) => reqTown.includes(loc) || reqState.includes(loc))) {
+    score += AGENT_REQUEST_WEIGHTS.locationMatch
+  }
+
+  // Requests store a free-text `category` field, not an enum — match loosely against propertyTypes
+  const reqCategory = (request.category || "").toLowerCase()
+  if (onboarding.propertyTypes?.some((t) => reqCategory.includes(t.toLowerCase()))) {
+    score += AGENT_REQUEST_WEIGHTS.propertyTypeMatch
+  }
+
+  const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000
+  if (new Date(request.createdAt).getTime() >= sevenDaysAgo) score += AGENT_REQUEST_WEIGHTS.recencyBonus
+
+  return score
+}
+
+const scoreMarketListingForAgent = (property, onboarding) => {
+  let score = 0
+  if (!onboarding || onboarding.skipped) return score
+
+  const agentLocations = [...(onboarding.locations || []), onboarding.otherLocation].filter(Boolean).map((l) => l.toLowerCase())
+  const propTown = (property.location?.town || "").toLowerCase()
+  const propState = (property.location?.state || "").toLowerCase()
+  if (agentLocations.some((loc) => propTown.includes(loc) || propState.includes(loc))) {
+    score += 40
+  }
+
+  if (onboarding.propertyTypes?.map((t) => t.toLowerCase()).includes(property.property_type)) {
+    score += 30
+  }
+  if (onboarding.category?.toLowerCase() === property.listing_type) {
+    score += 20
+  }
+
+  const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000
+  if (new Date(property.createdAt).getTime() >= sevenDaysAgo) score += 10
+
+  return score
+}
+
+module.exports = { scoreProperty, scoreRequestForAgent, scoreMarketListingForAgent }

@@ -30,7 +30,7 @@ const adminAuthMiddleware = require("./middleware/adminAuthMiddleware")
 
 // Helpers
 const notify = require("./utility/notify")
-const { scoreProperty } = require("./utility/feedScoring")
+const { scoreProperty, scoreMarketListingForAgent, scoreRequestForAgent } = require("./utility/feedScoring")
 const { expireOverdueOrders, ORDER_WINDOW_HOURS, TERMINAL_ORDER_STATUSES } = require("./utility/orderLifecycle.js")
 const { expireOverdueRequests, isRequestExpired, REQUEST_WINDOW_DAYS } = require("./utility/requestLifecycle.js")
 const { getResendClient, renderOtpEmail, renderWelcomeEmail, renderPasswordResetEmail, renderPasswordChangedEmail, renderListingOrderedEmail, renderSubscriptionConfirmedEmail, renderEmailChangeAlertEmail } = require("./emails")
@@ -41,6 +41,15 @@ const { cloudinary, avatarUpload, kycUpload, listingUpload } = require("./utilit
 
 require("dotenv").config()
 const router = express.Router()
+
+const slugify = (value = "") => value
+  .toString()
+  .normalize("NFKD")
+  .replace(/[\u0300-\u036f]/g, "")
+  .toLowerCase()
+  .replace(/[^a-z0-9]+/g, "-")
+  .replace(/^-+|-+$/g, "")
+  .slice(0, 80)
 
 // Snapshot Builder for Notifications
 const propertySnapshot = (p) => ({
@@ -189,7 +198,13 @@ router.get("/", async (req, res) => {
   =========================================*/
 router.post("/auth/register", registerLimiter, async (req, res) => {
   try {
-    const { fullName, email, username, password, role = "regular", website } = req.body
+    const { fullName, email, username, password, role = "regular", website, acceptedTerms} = req.body
+
+    if (acceptedTerms !== true) {
+      return res.status(400).json({
+        message: "You must confirm you are 18 or older and accept the terms to register",
+      })
+    }
 
     if (website && website.toString().trim() !== "") {
       return res.status(201).json({
@@ -262,6 +277,7 @@ router.post("/auth/register", registerLimiter, async (req, res) => {
       role,
       otp,
       otpExpires,
+      termsAcceptedAt: new Date(),
     })
 
     const resend = getResendClient()
@@ -1407,6 +1423,81 @@ router.get("/feed", authMiddleware, async (req, res) => {
     return res.status(500).json({ message: "Failed to build feed", error: error.message })
   }
 })
+
+router.get("/agent-feed", authMiddleware, async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).select("onboarding role kycStatus")
+
+    if (user.role !== "agent") {
+      return res.status(403).json({ message: "This feed is only available to agent accounts" })
+    }
+
+    await expireOverdueRequests()
+
+    const [myListings, matchedRequests, marketListings] = await Promise.all([
+      // ─── 1. Their own listings' health ───
+      Property.find({ owner: req.user.id })
+        .sort({ createdAt: -1 })
+        .limit(20)
+        .lean(),
+
+      // ─── 2. Requests matching what they list ───
+      Request.find({
+        status: "open",
+        $or: [{ moderationStatus: "approved" }, { moderationStatus: { $exists: false } }],
+      })
+        .sort({ createdAt: -1 })
+        .limit(300)
+        .populate("requester", "fullName username avatar plan kycStatus")
+        .lean(),
+
+      // ─── 3. Competitive/market awareness — other agents' listings in the same category/location ───
+      Property.find({
+        owner: { $ne: req.user.id },
+        status: "available",
+        $or: [{ moderationStatus: "approved" }, { moderationStatus: { $exists: false } }],
+      })
+        .sort({ createdAt: -1 })
+        .limit(300)
+        .populate("owner", "fullName username avatar kycStatus plan")
+        .lean(),
+    ])
+
+    // Score and rank the requests
+    const scoredRequests = matchedRequests
+      .map((request) => ({ request, score: scoreRequestForAgent(request, user.onboarding) }))
+      .sort((a, b) => b.score - a.score || new Date(b.request.createdAt) - new Date(a.request.createdAt))
+      .slice(0, 20)
+      .map((s) => s.request)
+
+    // Score and rank market listings against the agent's own stated locations/property types
+    const scoredMarket = marketListings
+      .map((property) => ({ property, score: scoreMarketListingForAgent(property, user.onboarding) }))
+      .sort((a, b) => b.score - a.score || new Date(b.property.createdAt) - new Date(a.property.createdAt))
+      .slice(0, 20)
+      .map((s) => s.property)
+
+    // Flag listings needing attention: low engagement, or pending actions
+    const myListingsWithFlags = myListings.map((p) => ({
+      ...p,
+      needsAttention:
+        (p.likeCount || 0) === 0 &&
+        (p.commentCount || 0) === 0 &&
+        new Date(p.createdAt).getTime() < Date.now() - 7 * 24 * 60 * 60 * 1000, // stale with no engagement after a week
+      moderationFlag: p.moderationStatus && p.moderationStatus !== "approved",
+    }))
+
+    return res.status(200).json({
+      success: true,
+      myListings: myListingsWithFlags,
+      matchedRequests: scoredRequests,
+      marketListings: scoredMarket,
+      personalized: !!user.onboarding && !user.onboarding.skipped,
+    })
+  } catch (error) {
+    return res.status(500).json({ message: "Failed to build agent feed", error: error.message })
+  }
+})
 /*==================================================
   Bachs: Billing and subscription routes
   ==================================================*/
@@ -1759,6 +1850,9 @@ router.post("/create-listing", authMiddleware, listingUploadMiddleware, async (r
       moderationReasons,
     })
 
+    property.publicSlug = `${slugify([property.title, property.location?.town, property.location?.state].filter(Boolean).join("-"))}-${property._id.toString().slice(-8)}`
+    await property.save()
+
     return res.status(201).json({
       success: true,
       message: "Property created",
@@ -1766,6 +1860,30 @@ router.post("/create-listing", authMiddleware, listingUploadMiddleware, async (r
     })
   } catch (error) {
     return res.status(500).json({ message: "Failed to create property", error: error.message })
+  }
+})
+
+// Public SEO-friendly listing detail. Only approved, currently available
+// listings are exposed, and the response contains no private order data.
+router.get("/public/listings/:slug", async (req, res) => {
+  try {
+    const slug = String(req.params.slug || "").trim().toLowerCase()
+    const objectIdMatch = /^[a-f0-9]{24}$/i.test(slug) ? { _id: slug } : null
+    const property = await Property.findOne({
+      ...(objectIdMatch ? { $or: [{ publicSlug: slug }, objectIdMatch] } : { publicSlug: slug }),
+      status: "available",
+      $or: [{ moderationStatus: "approved" }, { moderationStatus: { $exists: false } }],
+    }).select("_id publicSlug title description listing_type property_type bedrooms amount currency location media status features commission owner createdAt updatedAt")
+      .populate("owner", "fullName username avatar kycStatus plan")
+      .lean()
+
+    if (!property) {
+      return res.status(404).json({ message: "Property not found" })
+    }
+
+    return res.status(200).json({ success: true, property })
+  } catch (error) {
+    return res.status(500).json({ message: "Failed to fetch public listing", error: error.message })
   }
 })
 
