@@ -3,6 +3,7 @@ const express = require("express")
 const bcrypt = require("bcrypt")
 const jwt = require("jsonwebtoken")
 const crypto = require("crypto")
+const { OAuth2Client } = require("google-auth-library")
 const axios = require("axios")
 const multer = require("multer")
 const User = require("./models/User")
@@ -35,12 +36,113 @@ const { expireOverdueOrders, ORDER_WINDOW_HOURS, TERMINAL_ORDER_STATUSES } = req
 const { expireOverdueRequests, isRequestExpired, REQUEST_WINDOW_DAYS } = require("./utility/requestLifecycle.js")
 const { getResendClient, renderOtpEmail, renderWelcomeEmail, renderPasswordResetEmail, renderPasswordChangedEmail, renderListingOrderedEmail, renderSubscriptionConfirmedEmail, renderEmailChangeAlertEmail } = require("./emails")
 const { validateEmailThoroughly } = require("./emails/emailValidation")
-const { loginLimiter, otpLimiter, verifyLimiter, registerLimiter, passwordResetLimiter } = require('./utility/rateLimiters')
+const { loginLimiter, otpLimiter, verifyLimiter, registerLimiter, googleAuthLimiter, passwordResetLimiter } = require('./utility/rateLimiters')
 const { bachs, verifyBachsSignature, getOrCreateBachsCustomer, getPlanPricing, PLAN_PRODUCTS, PRODUCT_TO_PLAN } = require('./utility/bachs')
 const { cloudinary, avatarUpload, kycUpload, listingUpload } = require("./utility/cloudinary")
 
 require("dotenv").config()
 const router = express.Router()
+const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID)
+
+// Keep token creation and public user fields identical across password, OTP,
+// and Google authentication. Provider identifiers and password hashes never
+// leave the backend.
+const issueAuthToken = (user) => jwt.sign(
+  { id: user._id, email: user.email },
+  process.env.JWT_SECRET,
+  { expiresIn: process.env.AUTH_TOKEN_EXPIRES_IN || "730h" }
+)
+
+const serializeAuthUser = (user) => ({
+  id: user._id,
+  email: user.email,
+  role: user.role,
+  fullName: user.fullName,
+  username: user.username,
+  phone: user.phone,
+  bio: user.bio,
+  country: user.country,
+  avatar: user.avatar,
+  emailVerified: user.emailVerified,
+  kycStatus: user.kycStatus,
+  plan: user.plan,
+  authMethods: {
+    password: Boolean(user.password),
+    google: Boolean(user.authProviders?.google?.subject),
+  },
+})
+
+const hashValue = (value) => crypto
+  .createHash("sha256")
+  .update(value)
+  .digest("hex")
+
+const googleCanVerifyMailbox = (payload) => Boolean(
+  payload.email_verified &&
+  (payload.email?.endsWith("@gmail.com") || payload.hd)
+)
+
+const verifyGoogleCredential = async ({ credential, nonceToken }) => {
+  if (!process.env.GOOGLE_CLIENT_ID) {
+    const error = new Error("Google authentication is not configured")
+    error.status = 503
+    throw error
+  }
+  if (!credential || !nonceToken) {
+    const error = new Error("Google credential and nonce are required")
+    error.status = 400
+    throw error
+  }
+
+  let nonceClaims
+  try {
+    nonceClaims = jwt.verify(nonceToken, process.env.JWT_SECRET)
+  } catch {
+    const error = new Error("The Google sign-in attempt expired. Please try again.")
+    error.status = 400
+    throw error
+  }
+
+  if (nonceClaims.purpose !== "google-auth-nonce") {
+    const error = new Error("Invalid Google sign-in attempt")
+    error.status = 400
+    throw error
+  }
+
+  const ticket = await googleClient.verifyIdToken({
+    idToken: credential,
+    audience: process.env.GOOGLE_CLIENT_ID,
+  })
+  const payload = ticket.getPayload()
+
+  if (!payload?.sub || !payload.email || !payload.email_verified) {
+    const error = new Error("Google did not return a verified email address")
+    error.status = 401
+    throw error
+  }
+  if (!payload.nonce || hashValue(payload.nonce) !== nonceClaims.nonceHash) {
+    const error = new Error("Google sign-in security check failed. Please try again.")
+    error.status = 401
+    throw error
+  }
+
+  return payload
+}
+
+const sendVerificationOtp = async (user) => {
+  const otp = crypto.randomInt(100000, 999999).toString()
+  user.otp = otp
+  user.otpExpires = new Date(Date.now() + 10 * 60 * 1000)
+  await user.save()
+
+  const resend = getResendClient()
+  await resend.emails.send({
+    from: process.env.AUTH_EMAIL,
+    to: user.email,
+    subject: "Verify your email",
+    html: renderOtpEmail(otp),
+  })
+}
 
 const slugify = (value = "") => value
   .toString()
@@ -193,6 +295,214 @@ router.get("/", async (req, res) => {
   }
 })
 
+// Create a short-lived, signed challenge. The raw nonce is also passed to
+// Google, while only its hash is trusted when the credential returns.
+router.get("/auth/google/nonce", googleAuthLimiter, (req, res) => {
+  const nonce = crypto.randomBytes(32).toString("hex")
+  const nonceToken = jwt.sign(
+    { purpose: "google-auth-nonce", nonceHash: hashValue(nonce) },
+    process.env.JWT_SECRET,
+    { expiresIn: "5m" }
+  )
+
+  return res.json({ nonce, nonceToken })
+})
+
+// Exchange the one-time Google credential for either a VenloRent session or
+// a short-lived signup ticket. The Google ID token is deliberately not saved.
+router.post("/auth/google", googleAuthLimiter, async (req, res) => {
+  try {
+    const payload = await verifyGoogleCredential(req.body)
+    const user = await User.findOne({ "authProviders.google.subject": payload.sub })
+
+    if (user) {
+      if (user.status !== "active") {
+        return res.status(403).json({
+          message: `Your account is currently ${user.status}. Please contact support for assistance.`,
+        })
+      }
+
+      if (!user.emailVerified) {
+        await sendVerificationOtp(user)
+        return res.json({
+          user: serializeAuthUser(user),
+          requiresEmailOtp: true,
+        })
+      }
+
+      return res.json({
+        token: issueAuthToken(user),
+        user: serializeAuthUser(user),
+        requiresEmailOtp: false,
+      })
+    }
+
+    const existingEmail = await User.findOne({ email: payload.email.toLowerCase() })
+    if (existingEmail) {
+      return res.status(409).json({
+        code: "ACCOUNT_LINK_REQUIRED",
+        message: "An account already uses this email. Sign in with your password, then link Google in Security settings.",
+      })
+    }
+
+    const signupToken = jwt.sign(
+      {
+        purpose: "google-signup",
+        googleSubject: payload.sub,
+        email: payload.email.toLowerCase(),
+        fullName: payload.name || "",
+        avatar: payload.picture || "",
+        googleCanVerifyMailbox: googleCanVerifyMailbox(payload),
+      },
+      process.env.JWT_SECRET,
+      { expiresIn: "10m" }
+    )
+
+    return res.json({
+      needsProfile: true,
+      signupToken,
+      profile: {
+        email: payload.email.toLowerCase(),
+        fullName: payload.name || "",
+        avatar: payload.picture || "",
+      },
+    })
+  } catch (error) {
+    return res.status(error.status || 401).json({
+      message: error.message || "Google authentication failed",
+    })
+  }
+})
+
+router.post("/auth/google/complete", googleAuthLimiter, async (req, res) => {
+  try {
+    const { signupToken, fullName, username, role = "regular", acceptedTerms } = req.body
+
+    if (acceptedTerms !== true) {
+      return res.status(400).json({ message: "You must accept the terms to register" })
+    }
+
+    let signup
+    try {
+      signup = jwt.verify(signupToken, process.env.JWT_SECRET)
+    } catch {
+      return res.status(400).json({ message: "Your Google signup session expired. Please start again." })
+    }
+
+    if (signup.purpose !== "google-signup" || !signup.googleSubject || !signup.email) {
+      return res.status(400).json({ message: "Invalid Google signup session" })
+    }
+
+    const fullNameText = fullName?.trim()
+    const usernameText = username?.trim().toLowerCase()
+    if (!fullNameText || !usernameText) {
+      return res.status(400).json({ message: "Full name and username are required" })
+    }
+    if (fullNameText.length > 100) {
+      return res.status(400).json({ message: "Full name cannot exceed 100 characters" })
+    }
+    if (usernameText.length < 3 || usernameText.length > 30 || !/^@?[a-zA-Z0-9_]+$/.test(usernameText)) {
+      return res.status(400).json({ message: "Choose a valid username between 3 and 30 characters" })
+    }
+    if (!["regular", "agent"].includes(role)) {
+      return res.status(400).json({ message: "Invalid role" })
+    }
+
+    const duplicate = await User.findOne({
+      $or: [
+        { email: signup.email },
+        { username: usernameText },
+        { "authProviders.google.subject": signup.googleSubject },
+      ],
+    })
+    if (duplicate) {
+      return res.status(409).json({ message: "Email, username, or Google account is already in use" })
+    }
+
+    const verifiedByGoogle = Boolean(signup.googleCanVerifyMailbox)
+    const user = await User.create({
+      fullName: fullNameText,
+      email: signup.email,
+      username: usernameText,
+      role,
+      avatar: signup.avatar || "",
+      termsAcceptedAt: new Date(),
+      emailVerified: verifiedByGoogle,
+      emailVerificationMethod: verifiedByGoogle ? "google" : null,
+      emailVerifiedAt: verifiedByGoogle ? new Date() : null,
+      authProviders: {
+        google: {
+          subject: signup.googleSubject,
+          emailAtLink: signup.email,
+          linkedAt: new Date(),
+        },
+      },
+    })
+
+    if (!verifiedByGoogle) await sendVerificationOtp(user)
+
+    const response = {
+      user: serializeAuthUser(user),
+      requiresEmailOtp: !verifiedByGoogle,
+    }
+    // Unverified third-party Google addresses receive a VenloRent session
+    // only after the existing OTP endpoint proves mailbox ownership.
+    if (verifiedByGoogle) response.token = issueAuthToken(user)
+
+    return res.status(201).json(response)
+  } catch (error) {
+    const status = error?.code === 11000 ? 409 : 500
+    return res.status(status).json({
+      message: status === 409 ? "This account is already registered" : "Failed to complete Google signup",
+    })
+  }
+})
+
+router.post("/auth/google/link", authMiddleware, googleAuthLimiter, async (req, res) => {
+  try {
+    const payload = await verifyGoogleCredential(req.body)
+    const user = await User.findById(req.user.id)
+    if (!user) return res.status(404).json({ message: "User not found" })
+
+    if (payload.email.toLowerCase() !== user.email.toLowerCase()) {
+      return res.status(400).json({
+        message: "Link the Google account that uses the same email as your VenloRent account.",
+      })
+    }
+
+    const linkedElsewhere = await User.findOne({
+      "authProviders.google.subject": payload.sub,
+      _id: { $ne: user._id },
+    })
+    if (linkedElsewhere) {
+      return res.status(409).json({ message: "That Google account is already linked" })
+    }
+
+    user.authProviders = user.authProviders || {}
+    user.authProviders.google = {
+      subject: payload.sub,
+      emailAtLink: payload.email.toLowerCase(),
+      linkedAt: new Date(),
+    }
+    if (googleCanVerifyMailbox(payload)) {
+      user.emailVerified = true
+      user.emailVerificationMethod = "google"
+      user.emailVerifiedAt = user.emailVerifiedAt || new Date()
+    }
+    await user.save()
+
+    return res.json({
+      success: true,
+      user: serializeAuthUser(user),
+      message: "Google account linked successfully",
+    })
+  } catch (error) {
+    return res.status(error.status || 500).json({
+      message: error.message || "Failed to link Google account",
+    })
+  }
+})
+
 /*=========================================
   Register a new user
   =========================================*/
@@ -224,15 +534,15 @@ router.post("/auth/register", registerLimiter, async (req, res) => {
 
     const errors = {}
 
-    if (emailText.length > 50) {
-      errors.email = "Email length cannot surpass 50 characters"
+    if (emailText.length > 254) {
+      errors.email = "Email length cannot surpass 254 characters"
     } else {
       const emailCheck = await validateEmailThoroughly(emailText)
       if (!emailCheck.valid) errors.email = emailCheck.reason
     }
 
-    if (fullNameText.length > 30) {
-      errors.fullName = "Full name length cannot surpass 30 characters"
+    if (fullNameText.length > 100) {
+      errors.fullName = "Full name length cannot surpass 100 characters"
     }
 
     if (usernameText.length > 30) {
@@ -326,6 +636,13 @@ router.post("/auth/login", loginLimiter, async (req, res) => {
       })
     }
 
+    if (!user.password) {
+      return res.status(409).json({
+        code: "GOOGLE_SIGN_IN_REQUIRED",
+        message: "This account uses Google sign-in. Use Continue with Google, or set a password through password recovery.",
+      })
+    }
+
     // Compare provided password with hashed password in DB using the model's comparePassword method.
     const isPasswordValid = await user.comparePassword(password)
     if (!isPasswordValid) {
@@ -351,33 +668,21 @@ router.post("/auth/login", loginLimiter, async (req, res) => {
       user.otpExpires = otpExpires
       await user.save()
 
-      return res.status(400).json({isEmailVerified: false, message: "Please verify your email. A new OTP has been sent"})
+      return res.status(400).json({
+        isEmailVerified: false,
+        role: user.role,
+        message: "Please verify your email. A new OTP has been sent",
+      })
     }
 
-    //Generate JWT token
-    const token = jwt.sign(
-      { id: user._id, email: user.email },
-      process.env.JWT_SECRET,
-      { expiresIn: "730h" }
-    )
-    const userResponse = {
-      id: user._id,
-      email: user.email,
-      role: user.role,
-      fullName: user.fullName,
-      username: user.username,
-      phone: user.phone,
-      bio: user.bio,
-      country: user.country,
-      avatar: user.avatar,
-      emailVerified: user.emailVerified,
-      kycStatus: user.kycStatus,
-      plan: user.plan,
-    }
+    // Previous inline token/user construction was replaced by the shared
+    // helpers so every authentication method returns the same safe shape.
+    // const token = jwt.sign(...)
+    const token = issueAuthToken(user)
     return res.status(200).json({
       message: "Login successful",
       token,
-      user: userResponse,
+      user: serializeAuthUser(user),
     })
   } catch (error) {
     return res.status(500).json({
@@ -440,7 +745,7 @@ router.post("/auth/email-verify", verifyLimiter, async (req, res) => {
   try {
     const { email, otp } = req.body
 
-    const user = await User.findOne({ email: email.toLowerCase().trim() }).select("-password")
+    const user = await User.findOne({ email: email.toLowerCase().trim() })
     if (!user) return res.status(400).json({ message: "User not found" })
 
     // Block guessing once locked out.
@@ -475,6 +780,8 @@ router.post("/auth/email-verify", verifyLimiter, async (req, res) => {
 
     // Success — reset attempt counters.
     user.emailVerified = true
+    user.emailVerificationMethod = "otp"
+    user.emailVerifiedAt = new Date()
     user.otp = null
     user.otpExpires = null
     user.otpAttempts = 0
@@ -494,13 +801,13 @@ router.post("/auth/email-verify", verifyLimiter, async (req, res) => {
       console.error("Failed to send welcome email:", emailError.message)
     }
 
-    //Generate JWT token
-    const token = jwt.sign(
-      { id: user._id, email: user.email },
-      process.env.JWT_SECRET,
-      { expiresIn: "168h" }
-    )
-    res.json({ success: true, token, user, message: "Email verified successfully!" })
+    const token = issueAuthToken(user)
+    res.json({
+      success: true,
+      token,
+      user: serializeAuthUser(user),
+      message: "Email verified successfully!",
+    })
   } catch (err) {
     console.error(err)
     return res.status(500).json({ message: "Server error" })
@@ -570,7 +877,7 @@ router.post("/auth/resend-otp", otpLimiter, async (req, res) => {
 // Fetches user data on page reload or for profile management.
 router.get("/profile", authMiddleware, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id).select("-password -otp -otpExpires")
+    const user = await User.findById(req.user.id).select("-otp -otpExpires")
 
     if (!user) {
       return res.status(404).json({ message: "User not found" })
@@ -588,9 +895,25 @@ router.get("/profile", authMiddleware, async (req, res) => {
       Follow.countDocuments({ follower: user._id }),
     ])
 
+    const safeUser = user.toObject()
+    safeUser.authMethods = {
+      password: Boolean(user.password),
+      google: Boolean(user.authProviders?.google?.subject),
+    }
+    delete safeUser.password
+    delete safeUser.authProviders
+    delete safeUser.otp
+    delete safeUser.otpExpires
+    delete safeUser.otpAttempts
+    delete safeUser.otpLockedUntil
+    delete safeUser.pendingEmailOtp
+    delete safeUser.pendingEmailOtpExpires
+    delete safeUser.resetPasswordToken
+    delete safeUser.resetPasswordExpires
+
     return res.status(200).json({
       success: true,
-      user,
+      user: safeUser,
       followersCount,
       followingCount,
     })
@@ -805,6 +1128,9 @@ router.post('/auth/password-reset', async (req, res) =>{
 
     // Set the new password — pre-save hook handles hashing
     user.password = password
+    user.emailVerified = true
+    user.emailVerificationMethod = user.emailVerificationMethod || "otp"
+    user.emailVerifiedAt = user.emailVerifiedAt || new Date()
     user.resetPasswordToken = null // invalidate immediately
     user.resetPasswordExpires = null
     await user.save() // pre-save hook fires here
@@ -846,6 +1172,12 @@ router.post('/auth/password-reset', async (req, res) =>{
       }
       const user = await User.findById(userId).select("fullName email password")
       if (!user) return res.status(404).json({ message: "User not found" })
+      if (!user.password) {
+        return res.status(409).json({
+          code: "PASSWORD_NOT_SET",
+          message: "This account does not have a password yet. Use password recovery to set one.",
+        })
+      }
   
       const passwordMatch = await bcrypt.compare(oldpass, user.password)
       if(!passwordMatch) return res.status(400).json({message: "Incorrect password"})
@@ -1522,18 +1854,25 @@ router.post('/billing/checkout-session', authMiddleware, async (req, res) => {
 
     const customerId = await getOrCreateBachsCustomer(user)
 
-    const session = await bachs.checkout.create({
-      customer: customerId,
-      product,
-      billing: 'subscription',
-      tax: 'auto',
-      settlement: 'NGN',
-      metadata: { plan },
-      success_url: `${process.env.APP_URL}/settings/subscription?status=success`,
-      cancel_url: `${process.env.APP_URL}/settings/subscription?status=cancelled`,
-    })
+    // Bachs creates subscriptions when checkout completes for a recurring
+    // catalog product. The current REST API expects product_cart and returns
+    // checkout_url; the previous SDK-shaped payload used obsolete fields.
+    const session = await bachs.checkoutSessions.create(
+      {
+        customer: { customer_id: customerId },
+        product_cart: [{ product_id: product, quantity: 1 }],
+        billing_currency: 'NGN',
+        metadata: { plan, user_id: String(user._id) },
+        success_url: `${process.env.APP_URL}/account/subscription?status=success`,
+        cancel_url: `${process.env.APP_URL}/account/subscription?status=cancelled`,
+      },
+      {
+        // Collapse accidental double-clicks while allowing a later new attempt.
+        idempotencyKey: `subscription-${user._id}-${plan}-${Math.floor(Date.now() / 600000)}`,
+      }
+    )
 
-    return res.status(200).json({ success: true, checkoutUrl: session.url })
+    return res.status(200).json({ success: true, checkoutUrl: session.checkout_url })
   } catch (error) {
     return res.status(500).json({ message: 'Failed to start checkout', error: error.message })
   }
@@ -1566,8 +1905,10 @@ router.post('/billing/webhook', async (req, res) => {
     }
 
     switch (event.type) {
-      case 'subscription.created':
-      case 'subscription.updated': {
+      case 'subscription.created': // Previous event names kept for compatibility.
+      case 'subscription.updated':
+      case 'customer.subscription.created':
+      case 'customer.subscription.updated': {
         const sub = event.data
         const resolvedPlan = sub.metadata?.plan || PRODUCT_TO_PLAN[sub.product] || 'free'
 
@@ -1642,7 +1983,8 @@ router.post('/billing/webhook', async (req, res) => {
         break
       }
       case 'subscription.canceled':
-      case 'subscription.deleted': {
+      case 'subscription.deleted':
+      case 'customer.subscription.deleted': {
         const sub = event.data
         await User.findOneAndUpdate(
           { bachsCustomerId: sub.customer },
@@ -1683,10 +2025,7 @@ router.post('/billing/portal-session', authMiddleware, async (req, res) => {
       return res.status(400).json({ message: 'No billing profile found for this account' })
     }
 
-    const portalSession = await bachs.customerSessions.create({
-      customer: user.bachsCustomerId,
-      return_url: `${process.env.APP_URL}/settings/subscription`,
-    })
+    const portalSession = await bachs.customerSessions.create(user.bachsCustomerId)
 
     return res.status(200).json({ success: true, portalUrl: portalSession.url })
   } catch (error) {
@@ -1870,9 +2209,11 @@ router.get("/public/listings/:slug", async (req, res) => {
     const slug = String(req.params.slug || "").trim().toLowerCase()
     const objectIdMatch = /^[a-f0-9]{24}$/i.test(slug) ? { _id: slug } : null
     const property = await Property.findOne({
-      ...(objectIdMatch ? { $or: [{ publicSlug: slug }, objectIdMatch] } : { publicSlug: slug }),
+      $and: [
+        objectIdMatch ? { $or: [{ publicSlug: slug }, objectIdMatch] } : { publicSlug: slug },
+        { $or: [{ moderationStatus: "approved" }, { moderationStatus: { $exists: false } }] },
+      ],
       status: "available",
-      $or: [{ moderationStatus: "approved" }, { moderationStatus: { $exists: false } }],
     }).select("_id publicSlug title description listing_type property_type bedrooms amount currency location media status features commission owner createdAt updatedAt")
       .populate("owner", "fullName username avatar kycStatus plan")
       .lean()
@@ -2227,6 +2568,15 @@ router.post("/create-request", authMiddleware, async (req, res) => {
       moderationReasons: moderation.reasons,
     })
 
+    // Match the public-listing URL pattern while retaining ObjectId fallback
+    // for requests created before public sharing was introduced.
+    request.publicSlug = `${slugify([
+      request.category || "property-request",
+      request.location?.town,
+      request.location?.state,
+    ].filter(Boolean).join("-"))}-${request._id.toString().slice(-8)}`
+    await request.save()
+
     if (moderation.isBlocked) {
       // it's created but held back from the public feed by the query filter below.
       return res.status(201).json({
@@ -2244,6 +2594,53 @@ router.post("/create-request", authMiddleware, async (req, res) => {
   } catch (error) {
     return res.status(500).json({
       message: "Failed to create request",
+      error: error.message,
+    })
+  }
+})
+
+// Public request detail. The response intentionally exposes only request
+// content, public activity totals, and the requester's public profile fields.
+router.get("/public/requests/:slug", async (req, res) => {
+  try {
+    await expireOverdueRequests()
+
+    const slug = String(req.params.slug || "").trim().toLowerCase()
+    const objectIdMatch = /^[a-f0-9]{24}$/i.test(slug) ? { _id: slug } : null
+    const request = await Request.findOne({
+      $and: [
+        objectIdMatch ? { $or: [{ publicSlug: slug }, objectIdMatch] } : { publicSlug: slug },
+        {
+          $or: [
+            { moderationStatus: "approved" },
+            { moderationStatus: { $exists: false } },
+          ],
+        },
+      ],
+      status: { $ne: "removed" },
+    })
+      .select("_id publicSlug description category location budget status expiresAt responseCount discussionCount requester createdAt updatedAt")
+      .populate("requester", "fullName username avatar role plan kycStatus")
+      .lean()
+
+    if (!request) {
+      return res.status(404).json({ message: "Request not found" })
+    }
+
+    // Use live collection counts so legacy or repaired data cannot display a
+    // stale cached total on a publicly shared page.
+    const [responseCount, discussionCount] = await Promise.all([
+      RequestResponse.countDocuments({ request: request._id, status: "active" }),
+      Discussion.countDocuments({ request: request._id, status: "active" }),
+    ])
+
+    return res.status(200).json({
+      success: true,
+      request: { ...request, responseCount, discussionCount },
+    })
+  } catch (error) {
+    return res.status(500).json({
+      message: "Failed to fetch public request",
       error: error.message,
     })
   }
@@ -2334,8 +2731,25 @@ router.get("/requests", async (req, res) => {
 // List agent responses for a request (public)
 router.get("/requests/:id/agent-responses", async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(404).json({ message: "Request not found" })
+    }
+
+    const request = await Request.findOne({
+      _id: req.params.id,
+      status: { $ne: "removed" },
+      $or: [
+        { moderationStatus: "approved" },
+        { moderationStatus: { $exists: false } },
+      ],
+    }).select("_id")
+
+    if (!request) {
+      return res.status(404).json({ message: "Request not found" })
+    }
+
     const responses = await RequestResponse.find({
-      request: req.params.id,
+      request: request._id,
       status: "active",
     })
       .sort({ createdAt: -1 })
@@ -2351,35 +2765,69 @@ router.get("/requests/:id/agent-responses", async (req, res) => {
 router.post("/requests/:id/agent-responses", authMiddleware, async (req, res) => {
   try {
     await expireOverdueRequests()
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(404).json({ message: "Request not found" })
+    }
+
     const text = req.body?.text?.toString().trim()
     if (!text) {
       return res.status(400).json({ message: "Response text is required" })
     }
 
     const user = await User.findById(req.user.id).select("role kycStatus")
-    if (!user || (user.role !== "agent" && user.kycStatus !== "verified")) {
+    if (!user || user.role !== "agent" || user.kycStatus !== "verified") {
       return res.status(403).json({ message: "Only verified agents can post responses" })
     }
 
-    const request = await Request.findById(req.params.id).select("_id requester description budget location status expiresAt")
+    const request = await Request.findById(req.params.id).select("_id requester description budget location status expiresAt moderationStatus")
     if (!request) {
       return res.status(404).json({ message: "Request not found" })
     }
-    if (isRequestExpired(request)) {
-      return res.status(400).json({ message: "Request has expired" })
+    if (request.moderationStatus && request.moderationStatus !== "approved") {
+      return res.status(400).json({ message: "Request is not available for responses" })
+    }
+    if (request.status !== "open" || isRequestExpired(request)) {
+      return res.status(400).json({ message: "Request is no longer active" })
+    }
+
+    let listingSnapshot
+    const listingId = req.body?.listingSnapshot?.listingId
+
+    if (listingId) {
+      if (!mongoose.isValidObjectId(listingId)) {
+        return res.status(400).json({ message: "Attached listing is invalid" })
+      }
+
+      const listing = await Property.findOne({
+        _id: listingId,
+        owner: req.user.id,
+        status: "available",
+        $or: [
+          { moderationStatus: "approved" },
+          { moderationStatus: { $exists: false } },
+        ],
+      }).select("_id publicSlug title amount location media")
+
+      if (!listing) {
+        return res.status(400).json({ message: "Attached listing is unavailable" })
+      }
+
+      listingSnapshot = {
+        listingId: listing._id,
+        title: listing.title,
+        price: listing.amount ? `₦${Number(listing.amount).toLocaleString("en-NG")}` : "",
+        location: [listing.location?.town, listing.location?.state].filter(Boolean).join(", "),
+        image: typeof listing.media?.[0] === "string"
+          ? listing.media[0]
+          : listing.media?.[0]?.url || "",
+      }
     }
 
     const response = await RequestResponse.create({
       request: request._id,
       author: req.user.id,
       text,
-      listingSnapshot: {
-        listingId: req.body?.listingSnapshot?.listingId || null,
-        title: req.body?.listingSnapshot?.title || "",
-        price: req.body?.listingSnapshot?.price || "",
-        location: req.body?.listingSnapshot?.location || "",
-        image: req.body?.listingSnapshot?.image || "",
-      },
+      listingSnapshot,
     })
 
     await notify({
@@ -2392,11 +2840,22 @@ router.post("/requests/:id/agent-responses", authMiddleware, async (req, res) =>
     })
 
     // Increment cached response count for fast feed display.
-    await Request.updateOne({ _id: request._id }, { $inc: { responseCount: 1 } })
+    const updatedRequest = await Request.findByIdAndUpdate(
+      request._id,
+      { $inc: { responseCount: 1 } },
+      { new: true }
+    ).select("responseCount discussionCount")
 
     const populated = await response.populate("author", "fullName username avatar role plan kycStatus")
 
-    return res.status(201).json({ success: true, response: populated })
+    return res.status(201).json({
+      success: true,
+      response: populated,
+      counts: {
+        responses: updatedRequest?.responseCount || 0,
+        discussions: updatedRequest?.discussionCount || 0,
+      },
+    })
   } catch (error) {
     return res.status(500).json({ message: "Failed to create response", error: error.message })
   }
@@ -2409,6 +2868,23 @@ router.post("/requests/:id/agent-responses", authMiddleware, async (req, res) =>
 // List discussion comments for a request (public)
 router.get("/requests/:id/discussions", async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(404).json({ message: "Request not found" })
+    }
+
+    const request = await Request.findOne({
+      _id: req.params.id,
+      status: { $ne: "removed" },
+      $or: [
+        { moderationStatus: "approved" },
+        { moderationStatus: { $exists: false } },
+      ],
+    }).select("_id")
+
+    if (!request) {
+      return res.status(404).json({ message: "Request not found" })
+    }
+
     // Optional auth: allow likedByMe without forcing login.
     let userId = null
     const authHeader = req.headers.authorization || ""
@@ -2423,7 +2899,7 @@ router.get("/requests/:id/discussions", async (req, res) => {
     }
 
     const comments = await Discussion.find({
-      request: req.params.id,
+      request: request._id,
       status: "active",
     })
       .sort({ createdAt: -1 })
@@ -2444,19 +2920,25 @@ router.get("/requests/:id/discussions", async (req, res) => {
 router.post("/requests/:id/discussions", authMiddleware, async (req, res) => {
   try {
     await expireOverdueRequests()
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(404).json({ message: "Request not found" })
+    }
 
     const text = req.body?.text?.toString().trim()
     if (!text) {
       return res.status(400).json({ message: "Comment text is required" })
     }
 
-    const request = await Request.findById(req.params.id).select("_id requester status expiresAt description budget location")
+    const request = await Request.findById(req.params.id).select("_id requester status expiresAt description budget location moderationStatus")
     if (!request) {
       return res.status(404).json({ message: "Request not found" })
     }
+    if (request.moderationStatus && request.moderationStatus !== "approved") {
+      return res.status(400).json({ message: "Request is not available for discussion" })
+    }
     // Guard both the stored status and the actual expiry timestamp.
-    if (isRequestExpired(request)) {
-      return res.status(400).json({ message: "Request has expired" })
+    if (request.status !== "open" || isRequestExpired(request)) {
+      return res.status(400).json({ message: "Request is no longer active" })
     }
 
     const comment = await Discussion.create({
@@ -2464,20 +2946,32 @@ router.post("/requests/:id/discussions", authMiddleware, async (req, res) => {
       author: req.user.id,
       text,
     })
-    await notify({// Send notification to requester about new discussion comment.
-      recipient:  request.requester,
-      sender:     req.user.id,
-      type:       "discussion",
+    // Notify the requester about new public discussion activity.
+    await notify({
+      recipient: request.requester,
+      sender: req.user.id,
+      type: "discussion",
       targetType: "Request",
-      targetId:   request._id,
-      snapshot:   requestSnapshot(request),
+      targetId: request._id,
+      snapshot: requestSnapshot(request),
     })
     // Increment cached discussion count for fast feed display.
-    await Request.updateOne({ _id: request._id }, { $inc: { discussionCount: 1 } })
+    const updatedRequest = await Request.findByIdAndUpdate(
+      request._id,
+      { $inc: { discussionCount: 1 } },
+      { new: true }
+    ).select("responseCount discussionCount")
 
-    const populated = await comment.populate("author", "fullName username avatar plan kycStatus")
+    const populated = await comment.populate("author", "fullName username avatar role plan kycStatus")
 
-    return res.status(201).json({ success: true, comment: populated })
+    return res.status(201).json({
+      success: true,
+      comment: populated,
+      counts: {
+        responses: updatedRequest?.responseCount || 0,
+        discussions: updatedRequest?.discussionCount || 0,
+      },
+    })
   } catch (error) {
     return res.status(500).json({ message: "Failed to create discussion comment", error: error.message })
   }

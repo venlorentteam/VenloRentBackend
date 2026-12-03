@@ -8,7 +8,7 @@ const userSchema = new mongoose.Schema(
       type: String,
       required: true,
       trim: true,
-      maxlength: 30,
+      maxlength: 100,
     },
     email: {
       type: String,
@@ -16,7 +16,7 @@ const userSchema = new mongoose.Schema(
       unique: true,
       lowercase: true,
       trim: true,
-      maxlength: 50,
+      maxlength: 254,
     },
     username: {
       type: String,
@@ -43,11 +43,33 @@ const userSchema = new mongoose.Schema(
       trim: true,
       default: "",
     },
-    // Password comes in plain text but is hashed in the pre-save hook below.
+    // Password is optional for accounts that authenticate exclusively through
+    // Google. Local accounts must still provide one during registration.
     password: {
       type: String,
-      required: true,
+      required() {
+        return !this.authProviders?.google?.subject
+      },
       minlength: 6,
+    },
+    authProviders: {
+      google: {
+        // Google's `sub` claim is the stable identity key. Email is retained
+        // only as an audit hint because it can change independently.
+        subject: {
+          type: String,
+          trim: true,
+        },
+        emailAtLink: {
+          type: String,
+          lowercase: true,
+          trim: true,
+        },
+        linkedAt: {
+          type: Date,
+          default: null,
+        },
+      },
     },
     country: {
       type: String,
@@ -100,6 +122,15 @@ const userSchema = new mongoose.Schema(
     emailVerified: {
       type: Boolean,
       default: false,
+    },
+    emailVerificationMethod: {
+      type: String,
+      enum: ["otp", "google", null],
+      default: null,
+    },
+    emailVerifiedAt: {
+      type: Date,
+      default: null,
     },
     pendingEmail: {
       type: String, 
@@ -222,16 +253,22 @@ const userSchema = new mongoose.Schema(
       type: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
       default: [],
     },
-    onboarding: {
-      completedAt: Date,
-      intent: String,
-      locations: [String],
-      otherLocation: String,
-      category: String,
-      propertyTypes: [String],
-      bedrooms: [String],
-      moveIn: String,
-    },
+    /*
+     * Previous duplicate onboarding definition (kept for migration review):
+     * onboarding: {
+     *   completedAt: Date,
+     *   intent: String,
+     *   locations: [String],
+     *   otherLocation: String,
+     *   category: String,
+     *   propertyTypes: [String],
+     *   bedrooms: [String],
+     *   moveIn: String,
+     * },
+     *
+     * It overrode the validated `searchIntent` shape above because JavaScript
+     * object keys cannot occur twice. The active schema now matches Onboarding.
+     */
     // Agent payout details are stored separately from the public profile so
     // sellers can update bank information later without re-registering.
     payoutDetails: {
@@ -276,10 +313,16 @@ const userSchema = new mongoose.Schema(
   }
 )
 
+// Prevent one Google identity from being attached to multiple VenloRent users.
+userSchema.index(
+  { "authProviders.google.subject": 1 },
+  { unique: true, sparse: true }
+)
+
 // Hash password before saving a user document.
 // `isModified("password")` prevents re-hashing an already-hashed password.
 userSchema.pre("save", async function (next) {
-  if (!this.isModified("password")) return next()
+  if (!this.isModified("password") || !this.password) return next()
 
   try {
     const saltRounds = 10
@@ -292,6 +335,7 @@ userSchema.pre("save", async function (next) {
 
 // Helper for login: compares plain text password with stored hash.
 userSchema.methods.comparePassword = async function (plainPassword) {
+  if (!this.password || !plainPassword) return false
   return bcrypt.compare(plainPassword, this.password)
 }
 

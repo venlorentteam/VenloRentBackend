@@ -9,7 +9,27 @@ const app = express()
 const PORT = process.env.PORT || 4000
 
 // Call Express Middlewares
-app.use(cors())
+// app.use(cors()) // Previous unrestricted CORS policy kept for audit context.
+const configuredOrigins = (process.env.ALLOWED_ORIGINS || "")
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean)
+const allowedOrigins = new Set([
+  "https://venlorent.com",
+  "https://www.venlorent.com",
+  "http://localhost:3000",
+  ...configuredOrigins,
+])
+
+app.use(cors({
+  credentials: true,
+  origin(origin, callback) {
+    // Requests without an Origin header include server-to-server calls and
+    // health checks; browser origins must be explicitly approved.
+    if (!origin || allowedOrigins.has(origin)) return callback(null, true)
+    return callback(new Error("Origin is not allowed by CORS"))
+  },
+}))
 app.use("/auth/kyc/didit-webhook", express.raw({ type: "application/json" })) // raw body required for HMAC verification in KYC webhook
 app.use("/billing/webhook", express.raw({ type: "application/json" })) // raw body required for HMAC verification in Bachs webhook
 // Raw body parsing is required to be placed before the general JSON parser, otherwise the webhook signature verification will fail due to altered request body.

@@ -43,6 +43,14 @@ module.exports = {
     'Too many accounts created from this IP. Please try again later.'
   ),
 
+  // Google credential exchange and nonce creation share one conservative
+  // limiter so an attacker cannot turn either endpoint into a token oracle.
+  googleAuthLimiter: createLimiter(
+    15,
+    20,
+    'Too many Google authentication attempts. Please try again later.'
+  ),
+
   // Password reset — sensitive, keep tight
   passwordResetLimiter: createLimiter(
     15,   // 15 minute window

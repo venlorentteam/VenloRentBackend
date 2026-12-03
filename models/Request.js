@@ -9,6 +9,14 @@ const requestSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
+    // Stable public URL identifier. Legacy requests remain reachable by id.
+    publicSlug: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      index: true,
+      sparse: true,
+    },
     // Core request fields used in the feed UI.
     description: {
       type: String,
